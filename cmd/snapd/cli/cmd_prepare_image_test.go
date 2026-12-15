@@ -228,6 +228,28 @@ func (s *SnapPrepareImageSuite) TestPrepareImageAllowSnapdKernelMismatch(c *C) {
 	})
 }
 
+func (s *SnapPrepareImageSuite) TestPrepareImageAppend(c *C) {
+	var opts *image.Options
+	prep := func(o *image.Options) error {
+		opts = o
+		return nil
+	}
+	r := cmdsnap.MockImagePrepare(prep)
+	defer r()
+
+	rest, err := cmdsnap.Parser(cmdsnap.Client()).ParseArgs([]string{"prepare-image", "--classic", "--append", "--snap=foo", "model", "prepare-dir"})
+	c.Assert(err, IsNil)
+	c.Assert(rest, DeepEquals, []string{})
+
+	c.Check(opts, DeepEquals, &image.Options{
+		Classic:    true,
+		Append:     true,
+		ModelFile:  "model",
+		PrepareDir: "prepare-dir",
+		Snaps:      []string{"foo"},
+	})
+}
+
 func (s *SnapPrepareImageSuite) TestReadSeedManifest(c *C) {
 	var opts *image.Options
 	prep := func(o *image.Options) error {

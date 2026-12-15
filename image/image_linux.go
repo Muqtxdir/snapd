@@ -45,6 +45,7 @@ import (
 	"github.com/snapcore/snapd/osutil"
 	_ "github.com/snapcore/snapd/overlord/configstate/configcore"
 	"github.com/snapcore/snapd/release"
+	"github.com/snapcore/snapd/seed"
 	"github.com/snapcore/snapd/seed/seedwriter"
 	"github.com/snapcore/snapd/snap"
 	"github.com/snapcore/snapd/snap/naming"
@@ -125,6 +126,14 @@ func Prepare(opts *Options) error {
 		return fmt.Errorf("cannot override model architecture: %s", model.Architecture())
 	}
 
+	var appendedTo []*seedwriter.ExistingSnap
+	if opts.Append {
+		appendedTo, err = appendToSeed(model, opts)
+		if err != nil {
+			return err
+		}
+	}
+
 	if !opts.Classic {
 		if model.Classic() {
 			return fmt.Errorf("--classic mode is required to prepare the image for a classic model")
@@ -173,6 +182,9 @@ func Prepare(opts *Options) error {
 	if err := setupSeed(tsto, model, opts); err != nil {
 		return err
 	}
+	if err := removeReplacedSnaps(appendedTo, opts); err != nil {
+		return err
+	}
 
 	if opts.Preseed {
 		// TODO: support UC22
@@ -196,6 +208,99 @@ func Prepare(opts *Options) error {
 		return preseedCore20(coreOpts)
 	}
 
+	return nil
+}
+
+// appendToSeed adds the snaps already seeded in opts.PrepareDir to opts, pinned
+// to their current revisions, and returns them. Without a seed it does nothing.
+func appendToSeed(model *asserts.Model, opts *Options) ([]*seedwriter.ExistingSnap, error) {
+	if !opts.Classic || !model.Classic() || model.Grade() != asserts.ModelGradeUnset {
+		return nil, fmt.Errorf("cannot append to a seed: only supported for classic models without modes")
+	}
+	seedDir := dirs.SnapSeedDirUnder(opts.PrepareDir)
+	if !osutil.FileExists(filepath.Join(seedDir, "seed.yaml")) {
+		return nil, nil
+	}
+
+	if err := checkSeedModel(seedDir, model); err != nil {
+		return nil, fmt.Errorf("cannot append to seed: %v", err)
+	}
+	existing, err := seedwriter.ExistingSnaps(seedDir)
+	if err != nil {
+		return nil, fmt.Errorf("cannot append to seed: %v", err)
+	}
+
+	if opts.SeedManifest == nil {
+		opts.SeedManifest = seedwriter.NewManifest()
+	}
+	if opts.SnapChannels == nil {
+		opts.SnapChannels = make(map[string]string)
+	}
+	requested := append([]string(nil), opts.Snaps...)
+	for _, sn := range existing {
+		if sn.Revision.Unset() {
+			return nil, fmt.Errorf("cannot append to seed: snap %q has no assertions", sn.Name)
+		}
+		if strutil.ListContains(requested, sn.Name) {
+			continue
+		}
+		opts.Snaps = append(opts.Snaps, sn.Name)
+		opts.SnapChannels[sn.Name] = sn.Channel
+		// this keeps any revision the given manifest already asks for
+		if err := opts.SeedManifest.SetAllowedSnapRevision(sn.Name, sn.Revision); err != nil {
+			return nil, err
+		}
+	}
+	return existing, nil
+}
+
+// checkSeedModel checks that the seed in seedDir was made for the given model.
+func checkSeedModel(seedDir string, model *asserts.Model) error {
+	db, err := asserts.OpenDatabase(&asserts.DatabaseConfig{
+		Backstore: asserts.NewMemoryBackstore(),
+		Trusted:   trusted,
+	})
+	if err != nil {
+		return err
+	}
+	sd, err := seed.Open(seedDir, "")
+	if err != nil {
+		return err
+	}
+	commitTo := func(b *asserts.Batch) error {
+		return b.CommitTo(db, nil)
+	}
+	if err := sd.LoadAssertions(db, commitTo); err != nil {
+		return err
+	}
+	if seedModel := sd.Model(); seedModel.Ref().Unique() != model.Ref().Unique() {
+		return fmt.Errorf("it was made for model %s/%s, not %s/%s", seedModel.BrandID(), seedModel.Model(), model.BrandID(), model.Model())
+	}
+	return nil
+}
+
+// removeReplacedSnaps removes the files of the snaps the seed had before an
+// append and does not list anymore.
+func removeReplacedSnaps(before []*seedwriter.ExistingSnap, opts *Options) error {
+	if len(before) == 0 {
+		return nil
+	}
+	after, err := seedwriter.ExistingSnaps(dirs.SnapSeedDirUnder(opts.PrepareDir))
+	if err != nil {
+		return err
+	}
+	listed := make(map[string]bool, len(after))
+	for _, sn := range after {
+		listed[sn.Path] = true
+	}
+	for _, sn := range before {
+		if listed[sn.Path] {
+			continue
+		}
+		if err := os.Remove(sn.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("cannot remove replaced snap: %v", err)
+		}
+	}
 	return nil
 }
 
@@ -609,10 +714,6 @@ func (s *imageSeeder) downloadSnaps(snapsToDownload []*seedwriter.SeedSnap, curS
 		if sn == nil {
 			return "", nil, fmt.Errorf("internal error: downloading unexpected snap %q", info.SnapName())
 		}
-		rev := revisions[info.SnapName().String()]
-		if rev.Unset() {
-			rev = info.Revision
-		}
 		seedComps := make(map[string]*seedwriter.SeedComponent, len(cinfos))
 		for _, ci := range cinfos {
 			// No path as these are downloaded components
@@ -622,7 +723,6 @@ func (s *imageSeeder) downloadSnaps(snapsToDownload []*seedwriter.SeedSnap, curS
 				Info:         ci,
 			}
 		}
-		fmt.Fprintf(Stdout, "Fetching %s (%s)\n", sn.SnapName(), rev)
 		if err := s.w.SetInfo(sn, info, seedComps); err != nil {
 			return "", nil, err
 		}
@@ -636,6 +736,17 @@ func (s *imageSeeder) downloadSnaps(snapsToDownload []*seedwriter.SeedSnap, curS
 		}
 
 		return sn.Path, compPaths, nil
+	}
+	beforeSnap := func(info *snap.Info, reusing bool) {
+		rev := revisions[info.SnapName().String()]
+		if rev.Unset() {
+			rev = info.Revision
+		}
+		action := "Fetching"
+		if reusing {
+			action = "Reusing"
+		}
+		fmt.Fprintf(Stdout, "%s %s (%s)\n", action, info.SnapName(), rev)
 	}
 	snapToDownloadOptions := make([]tooling.SnapToDownload, len(snapsToDownload))
 	for i, sn := range snapsToDownload {
@@ -682,6 +793,7 @@ func (s *imageSeeder) downloadSnaps(snapsToDownload []*seedwriter.SeedSnap, curS
 	})
 	downloadedSnaps, err = s.tsto.DownloadMany(snapToDownloadOptions, curSnaps, tooling.DownloadManyOptions{
 		BeforeDownloadFunc: beforeDownload,
+		BeforeSnapFunc:     beforeSnap,
 		EnforceValidation:  s.customizations.Validation == "enforce",
 	})
 	if err != nil {

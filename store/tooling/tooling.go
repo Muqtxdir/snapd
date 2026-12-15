@@ -234,7 +234,7 @@ func (tsto *ToolingStore) DownloadSnap(name string, comps []string, opts Downloa
 			RedirectChannel: sar.RedirectChannel,
 		}
 	} else {
-		downloadedSnap, err = tsto.snapDownload(targetFn, sar, opts)
+		downloadedSnap, err = tsto.snapDownload(targetFn, sar, opts, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -306,22 +306,29 @@ func (tsto *ToolingStore) downloadWithProgressBar(download func(progress.Meter) 
 	return download(pb)
 }
 
-func (tsto *ToolingStore) snapDownload(targetFn string, sar *store.SnapActionResult, opts DownloadSnapOptions) (downloadedSnap *DownloadedSnap, err error) {
+func (tsto *ToolingStore) snapDownload(targetFn string, sar *store.SnapActionResult, opts DownloadSnapOptions, beforeSnap func(info *snap.Info, reusing bool)) (downloadedSnap *DownloadedSnap, err error) {
 	snap := sar.Info
 	redirectChannel := sar.RedirectChannel
 
 	// check if we already have the right file
+	reusing := false
 	if osutil.FileExists(targetFn) {
 		sha3_384Dgst, size, err := osutil.FileDigest(targetFn, crypto.SHA3_384)
-		if err == nil && size == uint64(snap.DownloadInfo.Size) && fmt.Sprintf("%x", sha3_384Dgst) == snap.DownloadInfo.Sha3_384 {
-			logger.Debugf("not downloading, using existing file %s", targetFn)
-			return &DownloadedSnap{
-				Path:            targetFn,
-				Info:            snap,
-				RedirectChannel: redirectChannel,
-			}, nil
+		reusing = err == nil && size == uint64(snap.DownloadInfo.Size) && fmt.Sprintf("%x", sha3_384Dgst) == snap.DownloadInfo.Sha3_384
+		if !reusing {
+			logger.Debugf("File exists but has wrong hash, ignoring (here).")
 		}
-		logger.Debugf("File exists but has wrong hash, ignoring (here).")
+	}
+	if beforeSnap != nil {
+		beforeSnap(snap, reusing)
+	}
+	if reusing {
+		logger.Debugf("not downloading, using existing file %s", targetFn)
+		return &DownloadedSnap{
+			Path:            targetFn,
+			Info:            snap,
+			RedirectChannel: redirectChannel,
+		}, nil
 	}
 
 	download := func(pb progress.Meter) error {
@@ -362,6 +369,9 @@ type CurrentSnap struct {
 type DownloadManyOptions struct {
 	BeforeDownloadFunc func(*snap.Info, map[string]*snap.ComponentInfo) (targetPath string, compPaths map[string]string, err error)
 	EnforceValidation  bool
+	// BeforeSnapFunc if set, is called for each snap once it is known whether
+	// its file is already at the target path and does not need downloading.
+	BeforeSnapFunc func(info *snap.Info, reusing bool)
 }
 
 // DownloadMany downloads the specified snaps.
@@ -450,7 +460,7 @@ func (tsto *ToolingStore) DownloadMany(toDownload []SnapToDownload, curSnaps []*
 		if err != nil {
 			return nil, err
 		}
-		dlSnap, err := tsto.snapDownload(targetPath, &sar, DownloadSnapOptions{})
+		dlSnap, err := tsto.snapDownload(targetPath, &sar, DownloadSnapOptions{}, opts.BeforeSnapFunc)
 		if err != nil {
 			return nil, err
 		}

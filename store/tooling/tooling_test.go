@@ -21,6 +21,7 @@ package tooling_test
 
 import (
 	"context"
+	"crypto"
 	"encoding/base64"
 	"fmt"
 	"math/rand"
@@ -565,6 +566,34 @@ func (s *toolingSuite) TestDownloadManySnapWithComps(c *C) {
 
 	c.Check(numCore, Equals, 1)
 	c.Check(numReq, Equals, 1)
+}
+
+func (s *toolingSuite) TestDownloadManyBeforeSnap(c *C) {
+	s.setupSnaps(c, map[string]string{"core": "canonical"}, "")
+	digest, size, err := osutil.FileDigest(s.AssertedSnap("core"), crypto.SHA3_384)
+	c.Assert(err, IsNil)
+	info := s.AssertedSnapInfo("core")
+	info.Size = int64(size)
+	info.Sha3_384 = fmt.Sprintf("%x", digest)
+
+	target := filepath.Join(c.MkDir(), "core.snap")
+	var reused []bool
+	opts := tooling.DownloadManyOptions{
+		BeforeDownloadFunc: func(*snap.Info, map[string]*snap.ComponentInfo) (string, map[string]string, error) {
+			return target, nil, nil
+		},
+		BeforeSnapFunc: func(info *snap.Info, reusing bool) {
+			c.Check(info.SnapName().String(), Equals, "core")
+			// told before downloading
+			c.Check(osutil.FileExists(target), Equals, reusing)
+			reused = append(reused, reusing)
+		},
+	}
+	for i := 0; i < 2; i++ {
+		_, err := s.tsto.DownloadMany([]tooling.SnapToDownload{{Snap: naming.Snap("core")}}, nil, opts)
+		c.Assert(err, IsNil)
+	}
+	c.Check(reused, DeepEquals, []bool{false, true})
 }
 
 func (s *toolingSuite) TestSetAssertionMaxFormats(c *C) {

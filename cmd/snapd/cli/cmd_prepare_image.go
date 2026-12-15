@@ -43,6 +43,7 @@ type cmdPrepareImage struct {
 	// optional sysfs overlay
 	SysfsOverlay string `long:"sysfs-overlay"`
 	Architecture string `long:"arch"`
+	Append       bool   `long:"append"`
 
 	Positional struct {
 		ModelAssertionFn string
@@ -91,6 +92,8 @@ For preparing classic images it supports a --classic mode`),
 			"apparmor-features-dir": i18n.G("Optional path to apparmor kernel features directory (UC20+ only)"),
 			// TRANSLATORS: This should not start with a lowercase letter.
 			"arch": i18n.G("Specify an architecture for snaps for --classic when the model does not"),
+			// TRANSLATORS: This should not start with a lowercase letter.
+			"append": i18n.G("Keep the snaps already seeded in the target directory at their revisions and add the given ones (--classic only)"),
 			// TRANSLATORS: This should not start with a lowercase letter.
 			"snap": i18n.G("Include the given snap from the store or a local file and/or specify the channel to track for the given snap"),
 			// TRANSLATORS: This should not start with a lowercase letter.
@@ -191,6 +194,7 @@ func (x *cmdPrepareImage) Execute(args []string) error {
 
 	opts.PrepareDir = x.Positional.TargetDir
 	opts.Classic = x.Classic
+	opts.Append = x.Append
 
 	if x.PreseedSignKey != "" && !x.Preseed {
 		return fmt.Errorf("--preseed-sign-key cannot be used without --preseed")

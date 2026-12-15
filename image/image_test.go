@@ -22,10 +22,12 @@ package image_test
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -5193,6 +5195,182 @@ func (s *imageSuite) TestSetupSeedFetchText(c *C) {
 	c.Assert(s.stdout.String(), testutil.Contains, "Fetching pc-kernel (2)")
 	c.Assert(s.stdout.String(), testutil.Contains, "Fetching pc (10)")
 	c.Assert(s.stdout.String(), testutil.Contains, "Fetching required20 (2)")
+}
+
+func (s *imageSuite) mockPrepareClassic(c *C) {
+	s.AddCleanup(image.MockTrusted(s.StoreSigning.Trusted))
+	s.AddCleanup(sysdb.MockGenericClassicModel(s.StoreSigning.GenericClassicModel))
+	s.AddCleanup(image.MockNewToolingStoreFromModel(func(model *asserts.Model, fallbackArchitecture string) (*tooling.ToolingStore, error) {
+		return s.tsto, nil
+	}))
+	s.setupSnaps(c, nil, "")
+	// the store tells the size and hash of what it offers
+	for _, name := range []string{"required-snap18", "core18", "snapd", "snap-base-none"} {
+		digest, size, err := osutil.FileDigest(s.AssertedSnap(name), crypto.SHA3_384)
+		c.Assert(err, IsNil)
+		info := s.AssertedSnapInfo(name)
+		info.Size = int64(size)
+		info.Sha3_384 = fmt.Sprintf("%x", digest)
+	}
+}
+
+// seededSnaps checks that the snaps seed.yaml lists are there and returns their files.
+func (s *imageSuite) seededSnaps(c *C, preparedir string) (files []string) {
+	existing, err := seedwriter.ExistingSnaps(filepath.Join(preparedir, "var/lib/snapd/seed"))
+	c.Assert(err, IsNil)
+	for _, sn := range existing {
+		c.Check(sn.Path, testutil.FilePresent)
+		files = append(files, filepath.Base(sn.Path))
+	}
+	sort.Strings(files)
+	return files
+}
+
+func (s *imageSuite) TestPrepareAppend(c *C) {
+	s.mockPrepareClassic(c)
+	preparedir := c.MkDir()
+	snapsdir := filepath.Join(preparedir, "var/lib/snapd/seed/snaps")
+
+	// without a seed it is the same as no append
+	err := image.Prepare(&image.Options{
+		Architecture: "amd64",
+		PrepareDir:   preparedir,
+		Classic:      true,
+		Append:       true,
+		Snaps:        []string{"required-snap18", "core18"},
+		SnapChannels: map[string]string{"required-snap18": "candidate"},
+	})
+	c.Assert(err, IsNil)
+	c.Check(s.seededSnaps(c, preparedir), DeepEquals, []string{"core18_18.snap", "required-snap18_6.snap"})
+	c.Check(s.stdout.String(), testutil.Contains, "Fetching required-snap18 (6)")
+	c.Check(s.stdout.String(), Not(testutil.Contains), "Reusing")
+
+	// a file missing from the seed is fetched again
+	c.Assert(os.Remove(filepath.Join(snapsdir, "core18_18.snap")), IsNil)
+	s.stdout.Reset()
+	s.storeActions = nil
+
+	err = image.Prepare(&image.Options{
+		Architecture: "amd64",
+		PrepareDir:   preparedir,
+		Classic:      true,
+		Append:       true,
+		Snaps:        []string{"snap-base-none"},
+	})
+	c.Assert(err, IsNil)
+
+	c.Check(s.seededSnaps(c, preparedir), DeepEquals, []string{"core18_18.snap", "required-snap18_6.snap", "snap-base-none_1.snap"})
+
+	stdout := s.stdout.String()
+	c.Check(stdout, testutil.Contains, "Reusing required-snap18 (6)")
+	c.Check(stdout, Not(testutil.Contains), "Fetching required-snap18")
+	c.Check(stdout, testutil.Contains, "Fetching core18 (18)")
+	c.Check(stdout, testutil.Contains, "Fetching snap-base-none (1)")
+
+	// what was seeded is asked for by revision, what is new by channel
+	for _, a := range s.storeActions {
+		switch a.InstanceName {
+		case "required-snap18":
+			c.Check(a.Revision, Equals, snap.R(6))
+			c.Check(a.Channel, Equals, "")
+		case "snap-base-none":
+			c.Check(a.Revision.Unset(), Equals, true)
+			c.Check(a.Channel, Equals, "stable")
+		}
+	}
+
+	// the channel is kept
+	existing, err := seedwriter.ExistingSnaps(filepath.Dir(snapsdir))
+	c.Assert(err, IsNil)
+	channels := make(map[string]string)
+	for _, sn := range existing {
+		channels[sn.Name] = sn.Channel
+	}
+	c.Check(channels["required-snap18"], Equals, "candidate")
+}
+
+func (s *imageSuite) TestPrepareAppendNamedAgain(c *C) {
+	s.mockPrepareClassic(c)
+	preparedir := c.MkDir()
+	opts := func() *image.Options {
+		return &image.Options{
+			Architecture: "amd64",
+			PrepareDir:   preparedir,
+			Classic:      true,
+			Append:       true,
+			Snaps:        []string{"required-snap18"},
+		}
+	}
+	c.Assert(image.Prepare(opts()), IsNil)
+
+	// make it look as if an older revision was seeded
+	seeddir := filepath.Join(preparedir, "var/lib/snapd/seed")
+	older := filepath.Join(seeddir, "snaps/required-snap18_5.snap")
+	c.Assert(os.Rename(filepath.Join(seeddir, "snaps/required-snap18_6.snap"), older), IsNil)
+	seedYaml, err := os.ReadFile(filepath.Join(seeddir, "seed.yaml"))
+	c.Assert(err, IsNil)
+	seedYaml = bytes.ReplaceAll(seedYaml, []byte("required-snap18_6.snap"), []byte("required-snap18_5.snap"))
+	c.Assert(os.WriteFile(filepath.Join(seeddir, "seed.yaml"), seedYaml, 0644), IsNil)
+
+	s.storeActions = nil
+	c.Assert(image.Prepare(opts()), IsNil)
+
+	c.Check(s.storeActions[0].InstanceName, Equals, "required-snap18")
+	c.Check(s.storeActions[0].Revision.Unset(), Equals, true)
+	c.Check(s.seededSnaps(c, preparedir), testutil.Contains, "required-snap18_6.snap")
+	c.Check(older, testutil.FileAbsent)
+}
+
+func (s *imageSuite) TestPrepareAppendOtherModel(c *C) {
+	s.mockPrepareClassic(c)
+	preparedir := c.MkDir()
+	opts := &image.Options{
+		Architecture: "amd64",
+		PrepareDir:   preparedir,
+		Classic:      true,
+		Snaps:        []string{"required-snap18"},
+	}
+	c.Assert(image.Prepare(opts), IsNil)
+
+	model := s.Brands.Model("my-brand", "my-model", map[string]any{
+		"classic":      "true",
+		"architecture": "amd64",
+	})
+	fn := filepath.Join(c.MkDir(), "model")
+	c.Assert(os.WriteFile(fn, asserts.Encode(model), 0644), IsNil)
+	err := image.Prepare(&image.Options{
+		ModelFile:  fn,
+		PrepareDir: preparedir,
+		Classic:    true,
+		Append:     true,
+		Snaps:      []string{"core18"},
+	})
+	c.Assert(err, ErrorMatches, `cannot append to seed: it was made for model generic/generic-classic, not my-brand/my-model`)
+}
+
+func (s *imageSuite) TestPrepareAppendUnasserted(c *C) {
+	s.mockPrepareClassic(c)
+	preparedir := c.MkDir()
+	local := snaptest.MakeTestSnapWithFiles(c, snapBaseNone, [][]string{{"local", "local"}})
+	opts := &image.Options{
+		Architecture: "amd64",
+		PrepareDir:   preparedir,
+		Classic:      true,
+		Append:       true,
+		Snaps:        []string{local},
+	}
+	c.Assert(image.Prepare(opts), IsNil)
+
+	opts.Snaps = []string{"core18"}
+	err := image.Prepare(opts)
+	c.Assert(err, ErrorMatches, `cannot append to seed: snap "snap-base-none" has no assertions`)
+}
+
+func (s *imageSuite) TestPrepareAppendUnsupported(c *C) {
+	fn := filepath.Join(c.MkDir(), "model")
+	c.Assert(os.WriteFile(fn, asserts.Encode(s.model), 0644), IsNil)
+	err := image.Prepare(&image.Options{ModelFile: fn, Append: true})
+	c.Assert(err, ErrorMatches, `cannot append to a seed: only supported for classic models without modes`)
 }
 
 func (s *imageSuite) TestSetupSeedLocalComponents(c *C) {

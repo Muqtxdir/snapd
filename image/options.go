@@ -68,6 +68,11 @@ type Options struct {
 
 	PrepareDir string
 
+	// Append keeps the snaps already seeded in PrepareDir, at their
+	// current revisions, and adds Snaps to them. Snaps named again are
+	// requested anew. Supported only for classic models without modes.
+	Append bool
+
 	// Architecture to use if none is specified by the model,
 	// useful only for classic mode. If set must match the model otherwise.
 	Architecture string
